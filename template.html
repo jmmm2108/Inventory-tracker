@@ -306,6 +306,7 @@ td.short{color:var(--red);font-weight:700}
         <button class="btn sm link hidden" id="kitprint">Print</button>
         <button class="btn sm link" id="saveview">Save view</button>
         <button class="btn sm soft" id="csv">Export CSV</button>
+        <button class="btn sm soft" id="xlsx">Export Excel</button>
       </div>
     </div>
     <div id="mainview">
@@ -650,7 +651,7 @@ const QTY_HEADER = /qty|quantity|required/i;
 function rowsToKit(rows, source) {
   const s = v => String(v ?? "").replace(/\s+/g, " ").trim();
   const num = v => { const t = s(v).replace(/,/g, ""); if (!/^-?\d*\.?\d+$/.test(t)) return NaN; return parseFloat(t); };
-  let hi = -1, ic = 0, qcs = [], dc = -1, altc = -1;
+  let hi = -1, ic = 0, qcs = [], dc = -1, altc = -1, mfgc = -1;
   for (let i = 0; i < Math.min(rows.length, 30) && hi < 0; i++) {
     const r = (rows[i] || []).map(s);
     for (const re of ITEM_HEADERS) {
@@ -661,6 +662,7 @@ function rowsToKit(rows, source) {
       qcs = r.map((c, k) => QTY_HEADER.test(c) && !/alt/i.test(c) ? k : -1).filter(k => k >= 0);
       dc = r.findIndex(c => /desc/i.test(c));
       altc = r.findIndex(c => /alt/i.test(c) && /retiina|item/i.test(c));
+      mfgc = r.findIndex(c => /mfg|manuf/i.test(c) && !/alt/i.test(c));
     }
   }
   let title = "", qtyNames = [];
@@ -684,7 +686,7 @@ function rowsToKit(rows, source) {
     started = true;
     const key = code.toLowerCase(), line = map.get(key);
     if (line) line.qty += qty;
-    else map.set(key, {code, qty, desc: dc >= 0 ? cells[dc] : "", alt: altc >= 0 ? cells[altc] : ""});
+    else map.set(key, {code, qty, desc: dc >= 0 ? cells[dc] : "", alt: altc >= 0 ? cells[altc] : "", mfg: mfgc >= 0 ? cells[mfgc] : ""});
   }
   if (!map.size) throw new Error("No parts found. The sheet needs a “Retiina PN” or “Item code” column and a quantity column.");
   return {source, title, lines: [...map.values()], skipped, noQtyCol: !qcs.length, itemCol: hi >= 0 ? s(rows[hi][ic]) : "column A", qtyNames};
@@ -703,6 +705,15 @@ async function readKitFile(file) {
       const kit = rowsToKit(XLSX.utils.sheet_to_json(wb.Sheets[name], {header: 1, defval: "", raw: false, blankrows: true}), src);
       if (kit.itemCol !== "column A") kits.push(kit); else fallback = fallback || kit;
     } catch (e) { firstErr = firstErr || e; }
+  }
+  // A workbook can carry info / legend tabs (e.g. "Revision: A" with Purchased Assembly, Reference, Subassembly):
+  // when other tabs have real parts, drop any tab where not one item code (or alt) is in inventory.
+  const inInv = l => ITEM_KEY.has(l.code.toLowerCase()) || (l.alt && ITEM_KEY.has(l.alt.toLowerCase()));
+  const real = kits.filter(k => k.lines.some(inInv));
+  if (real.length && real.length < kits.length) {
+    const gone = kits.filter(k => !real.includes(k)).map(k => k.source.match(/tab “(.*)”/)?.[1] || k.source);
+    setTimeout(() => toast(`Skipped ${gone.length} tab${gone.length === 1 ? "" : "s"} with no inventory parts: ${gone.join(", ")}`), 2400);
+    return real;
   }
   if (kits.length) return kits;
   if (fallback) return [fallback];
@@ -777,7 +788,7 @@ function computeKits() {
     const lines = ls.map(({l, i, p, viaAlt, need}) => {
       const take = Math.min(need, p.left), order = need - take;
       p.left -= take;
-      return {kit: k, n: i + 1, p, code: p.code, orig: l.code, viaAlt, desc: l.desc || p.desc, per: l.qty, need, take, order,
+      return {kit: k, n: i + 1, p, code: p.code, orig: l.code, viaAlt, desc: l.desc || p.desc, mfg: l.mfg || "", alt: l.alt || "", per: l.qty, need, take, order,
         ocost: order * p.cost, st: kitStatus(p, order, need), alone: l.qty > 0 ? Math.floor(p.avail / l.qty) : Infinity};
     });
     const short = lines.filter(l => l.order > 0);
@@ -924,10 +935,10 @@ function kitCsv() {
   const dh = DET_F.map(([, l]) => l), dv = p => DET_F.map(([k]) => p.det[k]);
   if ($("kitrep").value === "all") {
     return [["Item code (Retiina PN)", "Description", "Used in (kit: qty)", "Required", ...dh, "Usable for kit", "Bin locations (warehouse/bin/qty)", "To order", "Unit cost", "Est. order cost", "Status"],
-      ...KIT_ROWS.map(l => [l.code, l.desc, l.p.kits.map(x => `${x.kit.name}: ${x.need}`).join("; "), l.need, ...dv(l.p), l.p.avail, bins(l.p), l.order, l.p.cost, l.ocost.toFixed(2), KSTATUS[l.st][0]])];
+      ...KIT_ROWS.map(l => [l.code, l.desc, l.p.kits.map(x => `${x.kit.name}: ${x.need}`).join("; "), l.need, ...dv(l.p), l.p.avail, bins(l.p), l.order, l.p.cost, Math.round(l.ocost * 100) / 100, KSTATUS[l.st][0]])];
   }
   return [["Kit", "Kit qty", "#", "Item code (Retiina PN)", "Description", "Qty per kit", "Required", ...dh, "Usable for kit", "Covered", "Bin locations (warehouse/bin/qty)", "To order", "Unit cost", "Est. order cost", "Status"],
-    ...KIT_ROWS.map(l => [l.kit.name, l.kit.n, l.n, l.code, l.desc, l.per, l.need, ...dv(l.p), l.p.avail, l.take, bins(l.p), l.order, l.p.cost, l.ocost.toFixed(2), KSTATUS[l.st][0]])];
+    ...KIT_ROWS.map(l => [l.kit.name, l.kit.n, l.n, l.code, l.desc, l.per, l.need, ...dv(l.p), l.p.avail, l.take, bins(l.p), l.order, l.p.cost, Math.round(l.ocost * 100) / 100, KSTATUS[l.st][0]])];
 }
 
 /* ---------- part modal ---------- */
@@ -1067,26 +1078,132 @@ $("kitout").onclick = e => {
 };
 $("kitprint").onclick = () => window.print();
 
-$("csv").onclick = () => {
+// Rows for the current tab / kit report: {rows: [header, ...data], name: file name without extension, msg}.
+function exportData() {
+  const day = new Date().toISOString().slice(0, 10);
   if (S.tab === "kit") {
-    if (!KITS.length) return toast("Load a kit first.");
+    if (!KITS.length) return null;
     const v = $("kitrep").value, k = KITS.find(x => String(x.id) === v);
     const label = v === "all" ? `${KITS.length}_kits_combined` : `${(k.name.split(" · ")[0]).replace(/[^\w-]+/g, "_")}_x${k.n}`;
-    downloadCsv(kitCsv(), `kit_check_${label}_${new Date().toISOString().slice(0, 10)}.csv`);
-    return toast(`Exported ${KIT_ROWS.length} lines.`);
+    return {rows: kitCsv(), name: `kit_check_${label}_${day}`, sheet: "Kit check", msg: `Exported ${KIT_ROWS.length} lines.`};
   }
   const T = TABS[S.tab];
   const plain = {
     part: [["Item code", g => g.item], ["Description", g => g.desc], ["Whse", g => g.wh], ["Warehouse", g => g.whn], ...DET_F.map(([k, l]) => [l, g => g.det[k]]), ["Bin location", g => g.bins.map(r => r.bin).join("; ") || "No bin"], ["Status", g => PSTATUS[g.st][0]]],
     wh: [["Warehouse", g => g.wh], ["Name", g => g.whn], ["Bins", g => g.nbin], ["Parts", g => g.nitem], ["Bin records", g => g.rows.length], ["On hand", g => g.qoh], ["Committed", g => g.com]],
   }[S.tab];
-  const q = v => { v = String(v ?? ""); return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; };
-  const csv = [plain.map(c => q(c[0])).join(","), ...CURRENT.map(d => plain.map(c => q(c[1](d))).join(","))].join("\r\n");
+  return {rows: [plain.map(c => c[0]), ...CURRENT.map(d => plain.map(c => c[1](d) ?? ""))],
+    name: `inventory_${S.tab}${S.wh ? "_WH" + S.wh : ""}_${day}`, sheet: S.tab === "part" ? "By part" : "Warehouses",
+    msg: `Exported ${nf0.format(CURRENT.length)} ${T.noun}.`};
+}
+$("csv").onclick = () => {
+  const x = exportData(); if (!x) return toast("Load a kit first.");
+  downloadCsv(x.rows, x.name + ".csv"); toast(x.msg);
+};
+function loadExcelJs() {
+  if (window.ExcelJS) return Promise.resolve();
+  return new Promise((ok, no) => { const sc = document.createElement("script"); sc.src = "https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js"; sc.onload = ok; sc.onerror = () => no(new Error("Could not load the Excel writer (needs internet).")); document.head.appendChild(sc); });
+}
+// Kit check workbook laid out like the purchasing kit sheets: one block per kit (title, blue header, lines, subtotal),
+// plus a "Kit Summary" sheet whose subtotals are formulas pointing at each block.
+async function kitExcel(name) {
+  await loadExcelJs();
+  const C = KIT_CALC || computeKits(), show = $("kitshow").value;
+  const filt = l => !show || (show === "short" ? l.order > 0 : l.order === 0);
+  const whTxt = C.wh ? `Stock from warehouse ${whLabel(C.wh)}` : "Stock from all warehouses";
+  const wb = new ExcelJS.Workbook(), SHEET = "Kit check";
+  const ws = wb.addWorksheet(SHEET, {views: [{state: "frozen", xSplit: 5, ySplit: 0}]});
+  const COLS = [["Qty / kit", 9], ["Required", 10], ["Retiina PN", 16], ["Mfg PN", 22], ["Description", 45], ["Alt Retiina PN", 14],
+    ["Status", 16], ["On Hand", 10], ["On PO", 9], ["On SO", 9], ["Committed", 11], ["Available", 10], ["To order", 10],
+    ["Unit price", 11], ["Subtotal", 13], ["Bin locations", 32], ["Comments", 30]];
+  COLS.forEach(([, w], i) => { ws.getColumn(i + 1).width = w; });
+  const thin = {style: "thin", color: {argb: "FF9AA5B1"}}, box = {top: thin, left: thin, bottom: thin, right: thin};
+  const MONEY = '"$"#,##0.00', qtyFmt = v => Number.isInteger(v) ? "#,##0" : "#,##0.00";
+  const ST_COLOR = {order: "FFB42318", onpo: "FF1D5BA8", ok: "FF1A7F4B", nf: "FF5B6778"};
+  const L = c => String.fromCharCode(64 + c); // column number -> letter (A..Q)
+  const summary = [];
+  let r = 1;
+  for (const R of C.kits) {
+    const lines = R.lines.filter(filt);
+    const t = ws.getRow(r);
+    t.getCell(1).value = R.k.name.split(" · ")[0];
+    t.getCell(1).font = {bold: true, size: 14};
+    t.getCell(5).value = `${R.k.title || R.k.name} · ${nf0.format(R.n)} kit${R.n === 1 ? "" : "s"} · ${whTxt}`;
+    t.getCell(5).font = {italic: true, color: {argb: "FF5B6778"}};
+    r++;
+    const h = ws.getRow(r); h.height = 32;
+    COLS.forEach(([label], i) => {
+      const c = h.getCell(i + 1); c.value = label; c.border = box;
+      c.font = {bold: true}; c.fill = {type: "pattern", pattern: "solid", fgColor: {argb: "FF83CCEB"}};
+      c.alignment = {horizontal: "center", vertical: "middle", wrapText: true};
+    });
+    r++;
+    const first = r;
+    for (const l of lines) {
+      const d = l.p.det, row = ws.getRow(r);
+      const bins = l.p.bins.map(b => `${C.wh ? "" : b.wh + " "}${b.bin || "No bin"} (${nf.format(C.binQty(b))})`).join(", ");
+      const vals = [l.per, l.need, l.code, l.mfg, l.desc, l.viaAlt ? l.orig : l.alt, KSTATUS[l.st][0],
+        d.qoh, d.po, d.so, d.com, d.avail, l.order, l.p.cost || null, null, bins, ""];
+      vals.forEach((v, i) => { const c = row.getCell(i + 1); c.value = v === "" ? null : v; c.border = box; });
+      row.getCell(15).value = {formula: `${L(13)}${r}*${L(14)}${r}`, result: l.ocost};
+      [1, 2, 8, 9, 10, 11, 12, 13].forEach(i => { const c = row.getCell(i); c.numFmt = qtyFmt(+c.value || 0); c.alignment = {horizontal: "center"}; });
+      [14, 15].forEach(i => { row.getCell(i).numFmt = MONEY; });
+      [5, 16, 17].forEach(i => { row.getCell(i).alignment = {wrapText: true, vertical: "top"}; });
+      row.getCell(7).font = {bold: true, color: {argb: ST_COLOR[l.st]}};
+      if (l.order > 0) row.getCell(13).font = {bold: true, color: {argb: "FFB42318"}};
+      r++;
+    }
+    const s = ws.getRow(r);
+    s.getCell(14).value = "Subtotal"; s.getCell(14).font = {bold: true}; s.getCell(14).alignment = {horizontal: "right"};
+    s.getCell(15).value = lines.length ? {formula: `SUM(${L(15)}${first}:${L(15)}${r - 1})`, result: lines.reduce((a, l) => a + l.ocost, 0)} : 0;
+    s.getCell(15).font = {bold: true}; s.getCell(15).numFmt = MONEY; s.getCell(15).border = {top: thin, bottom: {style: "double"}};
+    summary.push({R, title: first - 2, sub: r, lines: lines.length, short: lines.filter(l => l.order > 0).length});
+    r += 3; // blank rows between kits
+  }
+  const sm = wb.addWorksheet("Kit Summary");
+  [["Kit", 24], ["Kits", 8], ["Lines", 8], ["Lines to order", 14], ["Subtotal ($)", 16]].forEach(([, w], i) => { sm.getColumn(i + 1).width = w; });
+  sm.getCell("A1").value = "Kit Summary"; sm.getCell("A1").font = {bold: true, size: 12};
+  sm.getCell("A2").value = whTxt; sm.getCell("A2").font = {italic: true, color: {argb: "FF5B6778"}};
+  ["Kit", "Kits", "Lines", "Lines to order", "Subtotal ($)"].forEach((v, i) => {
+    const c = sm.getRow(3).getCell(i + 1); c.value = v; c.font = {bold: true}; c.border = box;
+    c.fill = {type: "pattern", pattern: "solid", fgColor: {argb: "FFD9E1F2"}}; c.alignment = {horizontal: i ? "center" : "left"};
+  });
+  const ref = (col, row) => `'${SHEET}'!${col}${row}`;
+  summary.forEach((x, i) => {
+    const row = sm.getRow(4 + i);
+    row.getCell(1).value = {formula: ref("A", x.title), result: x.R.k.name.split(" · ")[0]};
+    row.getCell(2).value = x.R.n; row.getCell(3).value = x.lines; row.getCell(4).value = x.short;
+    row.getCell(5).value = {formula: ref("O", x.sub), result: x.R.ocost};
+    row.getCell(5).numFmt = MONEY; row.getCell(5).font = {color: {argb: "FF008000"}};
+    for (let c = 1; c <= 5; c++) row.getCell(c).border = box;
+    [2, 3, 4].forEach(c => { row.getCell(c).alignment = {horizontal: "center"}; });
+  });
+  const tr = sm.getRow(4 + summary.length);
+  tr.getCell(1).value = "Total"; tr.getCell(1).font = {bold: true};
+  tr.getCell(5).value = {formula: `SUM(E4:E${3 + summary.length})`, result: summary.reduce((a, x) => a + x.R.ocost, 0)};
+  tr.getCell(5).numFmt = MONEY; tr.getCell(5).font = {bold: true, color: {argb: "FF008000"}};
+  tr.getCell(5).border = {top: thin, bottom: {style: "double"}};
+  const buf = await wb.xlsx.writeBuffer();
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob(["﻿" + csv], {type: "text/csv"}));
-  a.download = `inventory_${S.tab}${S.wh ? "_WH" + S.wh : ""}_${new Date().toISOString().slice(0, 10)}.csv`;
-  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  toast(`Exported ${nf0.format(CURRENT.length)} ${T.noun}.`);
+  a.href = URL.createObjectURL(new Blob([buf], {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));
+  a.download = name + ".xlsx"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+$("xlsx").onclick = async () => {
+  const x = exportData(); if (!x) return toast("Load a kit first.");
+  if (S.tab === "kit") {
+    try { await kitExcel(x.name.replace(/_\d+_kits_combined_|_[^_]+_x\d+_/, "_")); toast(`Exported ${KITS.length} kit${KITS.length === 1 ? "" : "s"} to Excel.`); }
+    catch (err) { toast(err.message); }
+    return;
+  }
+  try { await loadXlsxLib(); } catch (err) { return toast(err.message); }
+  const ws = XLSX.utils.aoa_to_sheet(x.rows);
+  // column widths from the longest value (capped), header row filter
+  ws["!cols"] = x.rows[0].map((_, c) => ({wch: Math.min(50, Math.max(8, ...x.rows.slice(0, 500).map(r => String(r[c] ?? "").length + 2)))}));
+  ws["!autofilter"] = {ref: XLSX.utils.encode_range({s: {r: 0, c: 0}, e: {r: x.rows.length - 1, c: x.rows[0].length - 1}})};
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, x.sheet);
+  XLSX.writeFile(wb, x.name + ".xlsx");
+  toast(x.msg);
 };
 
 /* ---------- load a new Excel export in the browser ---------- */
